@@ -3,7 +3,7 @@ const HELP = `Пришли .tendies как документ с подписью 
 @автор
 #город #неон
 
-Затем отдельно пришли видео MP4 через галерею. До 19 МБ на файл. После одобрения оба файла и подпись станут общедоступны в GitHub и Tendies Studio. Отправляй только работы, которые имеешь право публиковать. /cancel сбрасывает черновик.`;
+Затем отдельно пришли MP4 как видео или документ. До 19 МБ на файл. После одобрения оба файла и подпись станут общедоступны в GitHub и Tendies Studio. Отправляй только работы, которые имеешь право публиковать. /status покажет состояние заявки. /cancel сбрасывает черновик.`;
 const cors = {"Access-Control-Allow-Origin":"*", "Cache-Control":"no-store"};
 const id = () => crypto.randomUUID().replaceAll("-","").slice(0,24);
 const ok = () => new Response("OK");
@@ -14,21 +14,50 @@ async function tg(e,method,body) {
   const res = await fetch("https://api.telegram.org/bot"+e.BOT_TOKEN+"/"+method,{
     method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)
   });
-  if (!res.ok || !(await res.json()).ok) throw Error(method);
+  if (!res.ok || !(await res.json()).ok) {
+    console.warn("Telegram",method,res.status);
+    throw Error(method);
+  }
 }
 const say = (e,chat_id,text) => tg(e,"sendMessage",{chat_id,text,disable_web_page_preview:true});
 const notify = (e,uid,text) => say(e,uid,text).catch(()=>console.warn("notification failed"));
 
+// Legacy rows hold a Telegram video file_id without a prefix.
+function media(value) {
+  if (value.startsWith("doc:")) return ["Document","document",value.slice(4)];
+  if (value.startsWith("anim:")) return ["Animation","animation",value.slice(5)];
+  return ["Video","video",value];
+}
+
 async function review(e,row) {
   const chat_id = e.ADMIN_ID;
-  await tg(e,"sendDocument",{chat_id,document:row.doc,caption:"Заявка "+row.id});
-  await tg(e,"sendVideo",{chat_id,video:row.video,caption:
-    [row.title,row.author,row.tags,row.id].join("\n"),
-    reply_markup:{inline_keyboard:[[
-      {text:"Принять",callback_data:"yes:"+row.id},
-      {text:"Отклонить",callback_data:"no:"+row.id}
-    ]]}});
+  const [type,field,fileId] = media(row.video);
+  const caption = [row.title,row.author,row.tags,row.id].join("\n");
+  const reject = {text:"Отклонить",callback_data:"no:"+row.id};
+  try {
+    await tg(e,"sendDocument",{chat_id,document:row.doc,caption:"Заявка "+row.id});
+    await tg(e,"send"+type,{chat_id,[field]:fileId,caption,
+      reply_markup:{inline_keyboard:[[{text:"Принять",callback_data:"yes:"+row.id},reject]]}});
+    return true;
+  } catch {
+    // Keep the submission in D1. Never offer approval without both attachments.
+    await tg(e,"sendMessage",{chat_id,
+      text:caption+"\nНе удалось доставить файлы. Повтори /pending или отклони заявку для повторной отправки.",
+      reply_markup:{inline_keyboard:[[reject]]},disable_web_page_preview:true
+    }).catch(()=>console.warn("Admin unavailable; check ADMIN_ID and /start"));
+    return false;
+  }
 }
+
+const states = {
+  draft:"Ожидаю MP4. Отправь его как видео или документ.",
+  pending:"Ваши обои отправлены на проверку. Дождитесь решения администратора.",
+  queued:"Обои одобрены. Идёт проверка файлов и публикация.",
+  live:"Обои опубликованы. Обнови библиотеку в приложении.",
+  rejected:"Заявка отклонена. Можно отправить новую работу.",
+  removing:"Публикация снимается.",
+  removed:"Публикация снята."
+};
 
 // Only the public job identifier is sent through workflow_dispatch.
 async function enqueue(e,key,remove) {
@@ -55,8 +84,16 @@ async function telegram(e,update) {
   if (cb) {
     const allowed = String(cb.from.id)===e.ADMIN_ID && String(cb.message?.chat.id)===e.ADMIN_ID;
     await tg(e,"answerCallbackQuery",{callback_query_id:cb.id,text:allowed?"Проверяю…":"Нет доступа"}).catch(()=>{});
-    if (!allowed || !/^(yes|no):[a-f0-9]{24}$/.test(cb.data)) return;
+    if (!allowed || !/^(yes|no|remove|keep):[a-f0-9]{24}$/.test(cb.data)) return;
     const [action,key] = cb.data.split(":");
+    if (action==="remove" || action==="keep") {
+      // Retire this confirmation before acting. A stale double tap must not enqueue twice.
+      if (!cb.message.message_id) return;
+      await tg(e,"editMessageReplyMarkup",{chat_id:e.ADMIN_ID,
+        message_id:cb.message.message_id,reply_markup:{inline_keyboard:[]}});
+      if (action==="keep") return notify(e,e.ADMIN_ID,"Удаление отменено.");
+      return enqueue(e,key,true);
+    }
     if (action==="yes") return enqueue(e,key,false);
     const row = await query(e,"UPDATE jobs SET state='rejected',doc='',video='' WHERE id=? AND state='pending' RETURNING uid,title",key).first();
     if (row) await notify(e,row.uid,"Отклонено • "+row.title);
@@ -69,12 +106,32 @@ async function telegram(e,update) {
   if (text==="/id") return reply(uid);
   if (text==="/start") return reply(HELP);
   if (e.ADMIN_ID==="-1") return reply("Библиотека настраивается. Администратор может узнать свой номер командой /id.");
+  if (text==="/status") {
+    const row=await query(e,`SELECT title,state FROM jobs WHERE uid=?
+      ORDER BY (state IN ('draft','pending','queued')) DESC,rowid DESC LIMIT 1`,uid).first();
+    return reply(row ? row.title+"\n"+states[row.state] : "Заявок пока нет. Инструкция — /start.");
+  }
+  if (text==="/pending" && uid!==e.ADMIN_ID)
+    return reply("Этот аккаунт не назначен администратором. Проверь свой /id и пятую строку TENDIES.");
   if (uid===e.ADMIN_ID) {
-    if (/^\/remove [a-f0-9]{24}$/.test(text)) return enqueue(e,text.slice(8),true);
+    if (text==="/remove") return reply("Скопируй ID из карточки обоев и отправь его сюда.");
+    const requested=text.match(/^(?:\/remove\s+)?([a-f0-9]{24})$/i);
+    if (requested) {
+      const row=await query(e,"SELECT id,title,author FROM jobs WHERE id=? AND state='live'",requested[1].toLowerCase()).first();
+      if (!row) return reply("Опубликованные обои с таким ID не найдены.");
+      return tg(e,"sendMessage",{chat_id:uid,disable_web_page_preview:true,
+        text:"Удалить обои из библиотеки и GitHub Releases?\n"+row.title+"\n"+row.author+"\nID: "+row.id,
+        reply_markup:{inline_keyboard:[[
+          {text:"Удалить",callback_data:"remove:"+row.id},
+          {text:"Отмена",callback_data:"keep:"+row.id}
+        ]]}});
+    }
     if (text==="/pending") {
       const {results}=await e.DB.prepare("SELECT * FROM jobs WHERE state='pending' ORDER BY stamp LIMIT 5").all();
-      for (const row of results) await review(e,row);
-      return reply("Показано заявок: "+results.length+" (до пяти)");
+      if (!results.length) return reply("Заявок на проверку нет.");
+      let count=0;
+      for (const row of results) if (await review(e,row)) count++;
+      return reply("Доставлено заявок: "+count+" из "+results.length+" (до пяти за раз).");
     }
     if (/^\/reset [a-f0-9]{24}$/.test(text)) {
       const r=await query(e,`UPDATE jobs SET state=CASE state WHEN 'queued' THEN 'pending' ELSE 'live' END
@@ -86,13 +143,14 @@ async function telegram(e,update) {
     await query(e,"DELETE FROM jobs WHERE uid=? AND state='draft'",uid).run();
     return reply("Черновик сброшен.");
   }
-  const file=msg.document||msg.video;
+  const file=msg.video||msg.animation||msg.document;
   if (!file) return reply(HELP);
   if (!(file.file_size>0 && file.file_size<=19000000)) return reply("До 19 МБ на файл.");
-  if (msg.document) {
+  const isPackage=msg.document && /\.tendies$/i.test(file.file_name||"");
+  if (isPackage) {
     const parts=(msg.caption||"").trim().split(/\r?\n/).map(s=>s.trim());
     const [title,author,tags]=parts;
-    if (!/\.tendies$/i.test(file.file_name||"") || parts.length!==3 ||
+    if (parts.length!==3 ||
         !title || title.length>70 || !author || author.length>40 ||
         tags.split(/\s+/).length>8 || !tags.split(/\s+/).every(t=>/^#[\p{L}\p{N}_-]{1,32}$/u.test(t)))
       return reply(HELP);
@@ -102,11 +160,18 @@ async function telegram(e,update) {
       doc=excluded.doc WHERE jobs.state='draft'`,id(),uid,uid,id(),title,author,tags,file.file_id).run();
     return reply(r.meta.changes?"Теперь пришли видео MP4.":"Дождись решения по предыдущей заявке.");
   }
-  if (file.mime_type!=="video/mp4") return reply("Нужно видео MP4.");
-  const row=await query(e,"UPDATE jobs SET video=?,state='pending' WHERE uid=? AND state='draft' RETURNING *",file.file_id,uid).first();
-  if (!row) return reply("Сначала отправь документ или дождись решения по заявке.");
-  await review(e,row);
-  return reply("На проверке. Бот сообщит решение.");
+  if (file.mime_type!=="video/mp4" && !/\.mp4$/i.test(file.file_name||"") &&
+      !(msg.video && !file.mime_type))
+    return reply("Отправь .tendies с подписью, затем отдельный MP4 до 19 МБ. Инструкция — /start.");
+  const prefix=msg.video?"":msg.animation?"anim:":"doc:";
+  const row=await query(e,`UPDATE jobs SET video=?,state='pending',stamp=unixepoch()
+    WHERE uid=? AND state='draft' RETURNING *`,prefix+file.file_id,uid).first();
+  if (!row) {
+    const existing=await query(e,"SELECT state FROM jobs WHERE uid=? AND state IN ('pending','queued')",uid).first();
+    return reply(existing?states[existing.state]:"Сначала отправь .tendies с подписью и дождись запроса MP4. Инструкция — /start.");
+  }
+  // Neither recipient's Telegram delivery should block the other.
+  await Promise.all([notify(e,uid,states.pending+"\nСтатус — /status"),review(e,row)]);
 }
 
 async function job(e,body) {
@@ -121,7 +186,7 @@ async function job(e,body) {
   }
   const row=await query(e,"SELECT * FROM jobs WHERE id=? AND state IN ('queued','removing')",body.id).first();
   if (!row) return missing();
-  if (body.action==="read") return Response.json({state:row.state,doc:row.doc,video:row.video});
+  if (body.action==="read") return Response.json({state:row.state,doc:row.doc,video:media(row.video)[2]});
   if (!["done","failed"].includes(body.action)) return missing();
   const success=body.action==="done", remove=row.state==="removing";
   const state=remove ? (success?"removed":"live") : (success?"live":"pending");
@@ -130,6 +195,7 @@ async function job(e,body) {
     WHERE id=? AND state=?`,state,+success,+success,row.id,row.state).run();
   if (changed.meta.changes) {
     if (success) await notify(e,row.uid,(remove?"Снято • ":"Опубликовано • ")+row.title);
+    if (!success && !remove) await notify(e,row.uid,"Не удалось опубликовать обои. Заявка снова на проверке.");
     await notify(e,e.ADMIN_ID,success?(remove?"Снято • "+row.id:"Опубликовано. Снять: /remove "+row.id):
       "Ошибка GitHub Actions • "+row.id+(remove?" • повтори /remove":" • проверь /pending"));
   }
@@ -168,8 +234,15 @@ export default {
       if (path==="/job" && e.JOB_SECRET && request.headers.get("Authorization")==="Bearer "+e.JOB_SECRET)
         return await job(e,await request.json());
       if (path==="/telegram" && e.HOOK_SECRET && request.headers.get("X-Telegram-Bot-Api-Secret-Token")===e.HOOK_SECRET) {
-        try { await telegram(e,await request.json()); }
-        catch { await notify(e,e.ADMIN_ID,"Не удалось обработать заявку. Проверь /pending и доступ к боту."); }
+        const update=await request.json();
+        try { await telegram(e,update); }
+        catch {
+          console.warn("Telegram update failed");
+          const msg=update.message;
+          if (msg?.chat.type==="private" && msg.from?.id===msg.chat.id)
+            await notify(e,msg.chat.id,"Ошибка обработки. Проверь /status перед повторной отправкой.");
+          await notify(e,e.ADMIN_ID,"Ошибка обработки. Проверь /pending и журнал Worker.");
+        }
         return ok();
       }
       return missing();
