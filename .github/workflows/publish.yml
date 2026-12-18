@@ -1,19 +1,16 @@
-yaml
-name: Publish wallpaper
+name: Tendies
 on:
   workflow_dispatch:
     inputs:
       job:
-        description: Moderated job ID
-        required: true
+        description: "Для настройки оставь пустым"
+        required: false
         type: string
 permissions:
   contents: write
-concurrency:
-  group: release-${{ inputs.job }}
-  cancel-in-progress: false
+concurrency: tendies-${{ inputs.job || 'deploy' }}
 jobs:
-  publish:
+  run:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 8
@@ -21,8 +18,25 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: python3 library.py publish
+      - run: node --check worker.mjs && python3 -m unittest
+      - shell: python
         env:
+          CONFIG: ${{ secrets.TENDIES }}
           JOB: ${{ inputs.job }}
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           GH_TOKEN: ${{ github.token }}
+        run: |
+          import os, re, subprocess
+          values = os.environ.pop("CONFIG").strip().splitlines()
+          keys = "9006072781:AAFHUl86bQ2xTkWl_XMmxGeX6X5eKcIXEhA c528dff3f95f7a4c1ce4d0c7a66e9ef9 cfut_exlrdi3Q8lgA20DkxvkDqpgkmwUTbCeVcHUdj9He8311a17d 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 7976855079".split()
+          patterns = [r"\d+:[\w-]+", r"[a-fA-F0-9]{32}", r"[\w.-]+", r"github_pat_\w+", r"[1-9]\d*"]
+          if len(values) not in (4, 5):
+              raise SystemExit("TENDIES: нужно 4 или 5 строк")
+          mode = "publish" if os.environ["JOB"] else "deploy"
+          for key, value, pattern in zip(keys, values, patterns):
+              value = value.strip()
+              if not re.fullmatch(pattern, value):
+                  raise SystemExit("Проверь " + key)
+              print("::add-mask::" + value, flush=True)
+              if mode == "deploy" or key == "BOT_TOKEN":
+                  os.environ[key] = value
+          subprocess.run(["python3", "library.py", mode], check=True)
