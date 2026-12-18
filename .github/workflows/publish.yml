@@ -27,7 +27,7 @@ jobs:
         run: |
           import os, re, subprocess
           values = os.environ.pop("CONFIG").strip().splitlines()
-          keys = "9006072781:AAFHUl86bQ2xTkWl_XMmxGeX6X5eKcIXEhA c528dff3f95f7a4c1ce4d0c7a66e9ef9 cfut_exlrdi3Q8lgA20DkxvkDqpgkmwUTbCeVcHUdj9He8311a17d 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 7976855079".split()
+          keys = "BOT_TOKEN CF_ACCOUNT_ID CF_API_TOKEN DISPATCH_TOKEN ADMIN_ID".split()
           patterns = [r"\d+:[\w-]+", r"[a-fA-F0-9]{32}", r"[\w.-]+", r"github_pat_\w+", r"[1-9]\d*"]
           if len(values) not in (4, 5):
               raise SystemExit("TENDIES: нужно 4 или 5 строк")
